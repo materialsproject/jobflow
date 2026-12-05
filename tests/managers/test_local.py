@@ -492,3 +492,66 @@ def test_resolve_references_both(memory_jobstore, clean_dir):
 
     responses = run_locally(Flow([job1, job2]), store=memory_jobstore)
     assert responses[job2.uuid][1].output == 4
+
+
+def test_error_in_replaced_flow_skips_children(memory_jobstore, clean_dir, capsys):
+    from jobflow import Flow, JobConfig, OnMissing, Response, job, run_locally
+
+    @job
+    def fail_job(a):
+        raise ValueError("Dummy")
+
+    @job
+    def ok_job(a):
+        return a + 1
+
+    @job
+    def first():
+        second_job = fail_job(1)
+        return Response(0, replace=Flow(second_job, output=second_job.output))
+
+    first_job = first()
+    last_job = ok_job(first_job.output)
+    last_job.name = "last"
+    grandchild_job = ok_job(last_job.output)
+    flow = Flow([first_job, last_job, grandchild_job])
+
+    responses = run_locally(flow, store=memory_jobstore)
+    assert last_job.uuid not in responses
+    assert grandchild_job.uuid not in responses
+
+    captured = capsys.readouterr()
+    assert "fail_job failed with exception" in captured.out
+    assert "Starting job - last" not in captured.out
+    assert "Could not resolve reference" not in captured.out
+
+    with pytest.raises(RuntimeError, match="Flow did not finish running successfully"):
+        run_locally(flow, store=memory_jobstore, ensure_success=True)
+
+    # A replaced Flow without output also propagates errors to children
+    @job
+    def first_no_output():
+        second_job = fail_job(1)
+        return Response(0, replace=Flow(second_job))
+
+    f_no_out = first_no_output()
+    child_no_out = ok_job(f_no_out.output)
+    responses_no_out = run_locally([f_no_out, child_no_out], store=memory_jobstore)
+    assert child_no_out.uuid not in responses_no_out
+
+    # Downstream job with OnMissing.NONE still resolves partial replaced Flow outputs
+    @job
+    def first_partial():
+        good = ok_job(1)
+        bad = fail_job(2)
+        return Response(0, replace=Flow([good, bad], output=[good.output, bad.output]))
+
+    @job
+    def collect(vals):
+        return vals
+
+    f_partial = first_partial()
+    collector = collect(f_partial.output)
+    collector.config = JobConfig(on_missing_references=OnMissing.NONE)
+    responses_partial = run_locally([f_partial, collector], store=memory_jobstore)
+    assert responses_partial[collector.uuid][1].output == [2, None]
