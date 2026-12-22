@@ -139,7 +139,10 @@ def run_locally(
         diversion_responses = []
         if response.replace is not None:
             # first run any restarts
-            diversion_responses.append(_run(response.replace))
+            replace_succeeded = _run(response.replace)
+            diversion_responses.append(replace_succeeded)
+            if not replace_succeeded:
+                errored.add(job.uuid)
 
         if response.detour is not None:
             # next any detours
